@@ -1,0 +1,483 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>텍스트 책 뷰어 (단일 파일)</title>
+  <style>
+    /* =============================
+       안내: 단일 HTML 텍스트 책 뷰어
+       - .txt 파일을 드래그&드롭 또는 선택해 읽습니다 (FileReader)
+       - 자동 페이지 분할 후 실제 책처럼 2페이지를 나란히 렌더링
+       - 좌/우 화살표, 버튼으로 이동. 페이지 넘김 애니메이션 포함
+       - 다크/라이트 모드, 글자/줄간격 조절, 북마크, 진행률 표시
+       ============================= */
+
+    :root {
+      --bg: #f7f3eb;          /* 라이트 배경 (부드러운 베이지) */
+      --page: #fffaf0;        /* 페이지 바탕 (크림) */
+      --text: #3e2f23;        /* 본문 진한 갈색 텍스트 */
+      --accent: #8b6f47;      /* 포커스/포인트 */
+      --shadow: rgba(0,0,0,.08);
+      --border: rgba(0,0,0,.06);
+      --control-bg: #efe7da;
+      --muted: #6b5b4a;
+
+      --font-size: 18px;      /* 사용자 조절 기준 */
+      --line-height: 1.8;     /* 사용자 조절 기준 */
+      --page-width: 420px;    /* 한 페이지 폭 */
+      --page-height: 600px;   /* 한 페이지 높이 */
+      --gutter: 28px;         /* 제본 홈(스프레드 간격) */
+      --radius: 14px;
+      --turn-ms: 320ms;       /* 넘김 애니메이션 시간 */
+    }
+
+    /* 다크 모드 변수 오버라이드 */
+    html.dark {
+      --bg: #151515;
+      --page: #1d1d1d;
+      --text: #e8e0d4;
+      --accent: #c7a574;
+      --shadow: rgba(0,0,0,.35);
+      --border: rgba(255,255,255,.06);
+      --control-bg: #26231f;
+      --muted: #b8ab97;
+    }
+
+    * { box-sizing: border-box; }
+    html, body { height: 100%; }
+    body {
+      margin: 0;
+      background: radial-gradient(1000px 600px at 50% -200px, rgba(0,0,0,.05), transparent), var(--bg);
+      color: var(--text);
+      font-family: ui-serif, Georgia, "Times New Roman", serif;
+      display: grid;
+      grid-template-rows: auto 1fr auto;
+      gap: 16px;
+    }
+
+    /* 상단 컨트롤 바 */
+    .toolbar {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 10px 14px;
+      background: var(--control-bg);
+      border-bottom: 1px solid var(--border);
+      position: sticky;
+      top: 0;
+      z-index: 5;
+    }
+
+    .toolbar .title { font-weight: 700; letter-spacing: .2px; }
+    .toolbar .spacer { flex: 1; }
+
+    .btn {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: #fff3; /* 투명도 있는 백 */
+      color: var(--text);
+      padding: 8px 12px;
+      border-radius: 10px;
+      cursor: pointer;
+      transition: transform .1s ease, background .2s ease, box-shadow .2s ease;
+    }
+    .btn:hover { background: #fff6; box-shadow: 0 2px 6px var(--shadow); }
+    .btn:active { transform: translateY(1px); }
+    .btn[disabled] { opacity: .5; cursor: not-allowed; }
+
+    input[type="file"] { display: none; }
+    .file-label { cursor: pointer; }
+
+    /* 메인 뷰(책 스프레드) */
+    .stage {
+      display: grid;
+      place-items: center;
+      padding: 10px 16px 24px;
+    }
+
+    .book {
+      position: relative;
+      display: grid;
+      grid-template-columns: var(--page-width) var(--gutter) var(--page-width);
+      align-items: stretch;
+      gap: 0;
+      perspective: 1600px;
+    }
+
+    .gutter { width: var(--gutter); background: transparent; }
+
+    .page {
+      width: var(--page-width);
+      height: var(--page-height);
+      background: var(--page);
+      border-radius: var(--radius);
+      box-shadow: 0 10px 30px var(--shadow);
+      border: 1px solid var(--border);
+      padding: 28px 28px 36px;
+      overflow: hidden;
+      position: relative;
+      display: flex;
+    }
+
+    .page-inner {
+      font-size: var(--font-size);
+      line-height: var(--line-height);
+      width: 100%;
+      overflow: hidden; /* 실제 영역을 기준으로 텍스트 높이를 측정 */
+      white-space: pre-wrap; /* 줄바꿈 보존 */
+    }
+
+    .page::after { /* 얕은 안쪽 그림자 */
+      content: "";
+      position: absolute;
+      inset: 0;
+      border-radius: inherit;
+      box-shadow: inset 0 0 0 1px var(--border);
+      pointer-events: none;
+    }
+
+    /* 페이지 넘김 애니메이션: 오른쪽 페이지가 왼쪽으로 뒤집히는 효과 */
+    .turning {
+      transform-origin: left center;
+      animation: turn var(--turn-ms) ease both;
+    }
+    @keyframes turn { from { transform: rotateY(0deg); } to { transform: rotateY(-12deg); } }
+
+    /* 드롭존(초기 안내) */
+    .dropzone {
+      width: min(820px, 90vw);
+      min-height: 240px;
+      border: 2px dashed var(--accent);
+      border-radius: 14px;
+      display: grid;
+      place-items: center;
+      padding: 28px;
+      text-align: center;
+      color: var(--muted);
+      background: linear-gradient(180deg, #00000008, transparent);
+    }
+    .dropzone.dragover { outline: 3px solid var(--accent); outline-offset: 4px; }
+
+    /* 하단 네비게이션 바 */
+    .nav {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      padding: 10px 14px 18px;
+    }
+    .page-indicator { min-width: 120px; text-align: center; opacity: .85; }
+    .range { accent-color: var(--accent); width: min(520px, 80vw); }
+
+    /* 반응형: 좁은 화면에서는 단일 페이지 뷰로 전환 */
+    @media (max-width: 980px) {
+      :root { --page-width: 92vw; --page-height: 68vh; }
+      .book { grid-template-columns: var(--page-width); }
+      .gutter, .page.left { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <!-- 상단 툴바: 파일 업로드, 보기 설정, 다크모드 -->
+  <div class="toolbar" role="toolbar">
+    <span class="title">텍스트 책 뷰어</span>
+    <label class="btn file-label" for="file">파일 업로드 (.txt)</label>
+    <input id="file" type="file" accept=".txt" />
+
+    <div class="spacer"></div>
+    <button class="btn" id="decFont" aria-label="글꼴 크기 축소">A-</button>
+    <button class="btn" id="incFont" aria-label="글꼴 크기 확대">A+</button>
+    <button class="btn" id="decLH" aria-label="줄간격 축소">LH-</button>
+    <button class="btn" id="incLH" aria-label="줄간격 확대">LH+</button>
+    <button class="btn" id="toggleTheme" aria-label="테마 전환">라이트/다크</button>
+    <button class="btn" id="addBookmark" aria-label="북마크 추가">북마크</button>
+  </div>
+
+  <!-- 초기 안내/드롭존 또는 실제 책 뷰가 표시되는 스테이지 -->
+  <main class="stage">
+    <div id="drop" class="dropzone" tabindex="0" aria-label="여기에 텍스트 파일을 드롭하거나 클릭하여 선택하세요">
+      <div>
+        <h2>📚 텍스트 파일을 가져와 읽기를 시작하세요</h2>
+        <p>드래그&드롭하거나, 상단의 "파일 업로드 (.txt)" 버튼을 클릭하세요.</p>
+        <p>좌/우 화살표, 버튼으로 페이지를 넘길 수 있습니다.</p>
+      </div>
+    </div>
+  </main>
+
+  <!-- 하단 네비게이션: 페이지 이동 및 진행률 -->
+  <div class="nav" aria-label="페이지 네비게이션">
+    <button class="btn" id="prev">← 이전</button>
+    <div class="page-indicator" id="counter">0 / 0</div>
+    <button class="btn" id="next">다음 →</button>
+  </div>
+  <div class="nav">
+    <input type="range" id="scrubber" class="range" min="1" value="1" step="1" />
+  </div>
+
+  <script>
+    // =============================
+    // 상태 및 유틸
+    // =============================
+    const state = {
+      rawText: '',           // 원본 텍스트
+      pages: [],             // 자동 분할된 페이지 문자열 배열
+      spreadIndex: 0,        // 현재 스프레드(왼쪽 페이지 기준) 인덱스 (0,2,4...)
+      isSingle: false,       // 1페이지 레이아웃 여부(반응형)
+      bookmarks: new Set(),  // 북마크: 페이지 번호 집합(1기반)
+      fontSize: 18,
+      lineHeight: 1.8
+    };
+
+    // DOM 참조
+    const drop = document.getElementById('drop');
+    const fileInput = document.getElementById('file');
+    const stage = document.querySelector('.stage');
+    const prevBtn = document.getElementById('prev');
+    const nextBtn = document.getElementById('next');
+    const counter = document.getElementById('counter');
+    const scrubber = document.getElementById('scrubber');
+    const addBm = document.getElementById('addBookmark');
+
+    // 설정 버튼
+    const incFont = document.getElementById('incFont');
+    const decFont = document.getElementById('decFont');
+    const incLH   = document.getElementById('incLH');
+    const decLH   = document.getElementById('decLH');
+    const toggleTheme = document.getElementById('toggleTheme');
+
+    // 보조: 현재 레이아웃이 단일 페이지인지 감지
+    const mediaQuery = window.matchMedia('(max-width: 980px)');
+    mediaQuery.addEventListener('change', () => {
+      state.isSingle = mediaQuery.matches;
+      if (state.pages.length) renderSpread(state.spreadIndex);
+    });
+    state.isSingle = mediaQuery.matches;
+
+    // =============================
+    // 파일 로드 (드래그&드롭 + 클릭 업로드)
+    // =============================
+    ;['dragenter','dragover'].forEach(ev=>drop.addEventListener(ev, e=>{ e.preventDefault(); drop.classList.add('dragover'); }));
+    ;['dragleave','drop'].forEach(ev=>drop.addEventListener(ev, e=>{ e.preventDefault(); drop.classList.remove('dragover'); }));
+    drop.addEventListener('drop', e => {
+      const f = e.dataTransfer.files[0];
+      if (f && f.type === 'text/plain') readFile(f);
+    });
+    drop.addEventListener('click', ()=> fileInput.click());
+    fileInput.addEventListener('change', e => { const f = e.target.files[0]; if (f) readFile(f); });
+
+    function readFile(file){
+      const reader = new FileReader();
+      reader.onload = () => { state.rawText = sanitize(reader.result || ''); paginate().then(()=> renderSpread(0)); };
+      reader.readAsText(file, 'utf-8');
+    }
+
+    function sanitize(text){
+      return String(text).replace(/\r\n?/g,'\n').replace(/\t/g,'  ');
+    }
+
+    // =============================
+    // 페이지 자동 분할 엔진
+    // - 가상 렌더링 컨테이너를 만들어 글자를 채워가며 높이 초과 지점 찾기
+    // - 이진 탐색으로 페이지 경계를 신속하게 계산
+    // =============================
+    async function paginate(){
+      // 가상 페이지 생성 (실제와 동일한 스타일)
+      const measurer = document.createElement('div');
+      measurer.className = 'page';
+      measurer.style.visibility = 'hidden';
+      measurer.style.position = 'fixed';
+      measurer.style.left = '-9999px';
+      const inner = document.createElement('div');
+      inner.className = 'page-inner';
+      measurer.appendChild(inner);
+      document.body.appendChild(measurer);
+
+      // 사용자 설정 반영
+      inner.style.fontSize = state.fontSize + 'px';
+      inner.style.lineHeight = state.lineHeight;
+
+      const text = state.rawText.trim();
+      const chars = [...text];
+      const pages = [];
+      let i = 0;
+      const maxH = measurer.clientHeight - 2; // 안전 여유
+
+      while (i < chars.length){
+        // 이진 탐색으로 이번 페이지에 들어갈 최대 문자 수 찾기
+        let lo = 1, hi = Math.min(chars.length - i, 4000), best = 1;
+        while (lo <= hi){
+          const mid = (lo + hi) >> 1;
+          inner.textContent = chars.slice(i, i + mid).join('');
+          if (inner.scrollHeight <= maxH){
+            best = mid; lo = mid + 1;
+          } else {
+            hi = mid - 1;
+          }
+        }
+        // 줄바꿈 기준으로 깔끔하게 자르기 (가능하면 마지막 개행 이전)
+        let end = i + best;
+        const slice = chars.slice(i, end).join('');
+        const lastBreak = slice.lastIndexOf('\n');
+        const lastSpace = slice.lastIndexOf(' ');
+        const preferred = Math.max(lastBreak, lastSpace);
+        const finalLen = preferred > 0 && end < chars.length ? preferred : slice.length;
+        pages.push(slice.slice(0, finalLen).trimEnd());
+        i += finalLen;
+      }
+
+      state.pages = pages;
+      state.spreadIndex = 0;
+
+      // UI 준비
+      scrubber.max = String(totalSpreads());
+      scrubber.value = '1';
+      counter.textContent = indicatorText();
+
+      // 책 DOM 생성
+      ensureBookShell();
+      document.querySelector('.page.left .page-inner').textContent = '';
+      document.querySelector('.page.right .page-inner').textContent = '';
+
+      // 측정기 제거
+      measurer.remove();
+    }
+
+    function totalSpreads(){
+      if (state.isSingle) return state.pages.length; // 단일 페이지 모드에서는 페이지 수 == 스프레드 수
+      return Math.ceil(state.pages.length / 2);
+    }
+
+    function indicatorText(){
+      const current = state.isSingle ? state.spreadIndex + 1 : Math.floor(state.spreadIndex/2) + 1;
+      return `${current} / ${totalSpreads()}`;
+    }
+
+    // =============================
+    // 렌더링 & 네비게이션
+    // =============================
+    function ensureBookShell(){
+      if (document.querySelector('.book')) return;
+      const book = document.createElement('div');
+      book.className = 'book';
+      book.innerHTML = `
+        <div class="page left"><div class="page-inner"></div></div>
+        <div class="gutter"></div>
+        <div class="page right"><div class="page-inner"></div></div>
+      `;
+      stage.innerHTML = '';
+      stage.appendChild(book);
+    }
+
+    function renderSpread(index){
+      if (!state.pages.length) return;
+      ensureBookShell();
+      const left = document.querySelector('.page.left .page-inner');
+      const right = document.querySelector('.page.right .page-inner');
+
+      if (state.isSingle){
+        left.parentElement.style.display = 'none';
+        document.querySelector('.gutter').style.display = 'none';
+        right.parentElement.style.display = 'flex';
+        right.textContent = state.pages[index] || '';
+      } else {
+        left.parentElement.style.display = 'flex';
+        document.querySelector('.gutter').style.display = 'block';
+        right.parentElement.style.display = 'flex';
+        left.textContent  = state.pages[index] || '';
+        right.textContent = state.pages[index + 1] || '';
+      }
+
+      // 진행률/인디케이터 업데이트
+      counter.textContent = indicatorText();
+      scrubber.max = String(totalSpreads());
+      scrubber.value = String(state.isSingle ? index + 1 : Math.floor(index/2) + 1);
+
+      // 버튼 상태
+      const lastIndex = state.isSingle ? state.pages.length - 1 : (state.pages.length % 2 === 0 ? state.pages.length - 2 : state.pages.length - 1);
+      prevBtn.disabled = index <= 0;
+      nextBtn.disabled = index >= lastIndex;
+    }
+
+    function next(){
+      const step = state.isSingle ? 1 : 2;
+      const nextIdx = Math.min(state.pages.length - 1, state.spreadIndex + step);
+      if (nextIdx !== state.spreadIndex){
+        flipAnimation('next');
+        state.spreadIndex = nextIdx;
+        renderSpread(state.spreadIndex);
+      }
+    }
+
+    function prev(){
+      const step = state.isSingle ? 1 : 2;
+      const prevIdx = Math.max(0, state.spreadIndex - step);
+      if (prevIdx !== state.spreadIndex){
+        flipAnimation('prev');
+        state.spreadIndex = prevIdx;
+        renderSpread(state.spreadIndex);
+      }
+    }
+
+    function flipAnimation(dir){
+      const page = document.querySelector('.page.right');
+      page.classList.add('turning');
+      setTimeout(()=> page.classList.remove('turning'), parseInt(getComputedStyle(document.documentElement).getPropertyValue('--turn-ms')));
+    }
+
+    // 버튼/키보드/스크러버 이벤트
+    nextBtn.addEventListener('click', next);
+    prevBtn.addEventListener('click', prev);
+    document.addEventListener('keydown', e=>{
+      if (e.key === 'ArrowRight') next();
+      if (e.key === 'ArrowLeft') prev();
+    });
+    scrubber.addEventListener('input', e=>{
+      const n = Number(e.target.value);
+      if (state.isSingle){
+        state.spreadIndex = n - 1;
+      } else {
+        state.spreadIndex = (n - 1) * 2;
+      }
+      renderSpread(state.spreadIndex);
+    });
+
+    // =============================
+    // 보기 설정: 폰트 크기/줄간격/테마/북마크
+    // =============================
+    function applyTypography(){
+      document.documentElement.style.setProperty('--font-size', state.fontSize + 'px');
+      document.documentElement.style.setProperty('--line-height', state.lineHeight);
+    }
+    incFont.addEventListener('click', ()=> { state.fontSize = Math.min(26, state.fontSize + 1); applyTypography(); if(state.pages.length) paginate().then(()=>renderSpread(state.spreadIndex)); });
+    decFont.addEventListener('click', ()=> { state.fontSize = Math.max(14, state.fontSize - 1); applyTypography(); if(state.pages.length) paginate().then(()=>renderSpread(state.spreadIndex)); });
+    incLH.addEventListener('click',   ()=> { state.lineHeight = Math.min(2.2, parseFloat((state.lineHeight + 0.1).toFixed(2))); applyTypography(); if(state.pages.length) paginate().then(()=>renderSpread(state.spreadIndex)); });
+    decLH.addEventListener('click',   ()=> { state.lineHeight = Math.max(1.4, parseFloat((state.lineHeight - 0.1).toFixed(2))); applyTypography(); if(state.pages.length) paginate().then(()=>renderSpread(state.spreadIndex)); });
+    toggleTheme.addEventListener('click', ()=> { document.documentElement.classList.toggle('dark'); });
+
+    addBm.addEventListener('click', ()=>{
+      const pageOneBased = state.isSingle ? state.spreadIndex + 1 : state.spreadIndex + 1; // 대표 페이지
+      if (state.bookmarks.has(pageOneBased)) {
+        state.bookmarks.delete(pageOneBased);
+        alert(`북마크 제거: 페이지 ${pageOneBased}`);
+      } else {
+        state.bookmarks.add(pageOneBased);
+        alert(`북마크 추가: 페이지 ${pageOneBased}`);
+      }
+    });
+
+    // 초기 데모: 첨부된 예시 파일 경로가 존재하면 로드 시도 (환경에 따라 실패 가능)
+    // 사용자가 드래그&드롭으로 쉽게 교체 가능
+    tryFetchSample();
+    function tryFetchSample(){
+      const samplePath = '운수좋은날.txt'; // 워크스페이스에 있을 경우 자동 로드 시도
+      fetch(samplePath).then(r=> r.ok ? r.text() : Promise.reject()).then(t=>{
+        state.rawText = sanitize(t);
+        paginate().then(()=> renderSpread(0));
+      }).catch(()=>{/* 무시: 로컬 파일 접근은 보안상 실패할 수 있음 */});
+    }
+  </script>
+</body>
+</html>
+
+
